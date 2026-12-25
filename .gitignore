@@ -13,5 +13,7 @@ output/
 *.pem
 *.key
 .ruff_cache/
+approvals.db
+audit.jsonl
 build/
 dist/

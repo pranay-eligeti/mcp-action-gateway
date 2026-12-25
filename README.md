@@ -18,14 +18,18 @@ It contains no employer credentials, PHI, private workflow definitions, or priva
 
 ```mermaid
 flowchart TD
-    A[MCP host] --> B[Typed tools and read-only resources]
-    B --> C[Action allowlist and approval check]
-    C --> D[Action registry]
-    D --> E[Local event]
-    D --> F[Optional n8n webhook or dry run]
-    C --> G[Structured in-memory audit]
-    E --> G
-    F --> G
+    A[MCP host and model] --> B[Typed tools and read-only resources]
+    B --> C[Action allowlist]
+    C --> D{Sensitive action?}
+    D -- no --> F[Action registry]
+    D -- yes --> E[Pending request, nothing runs]
+    P[Person: python -m src.approve] -- signed decision --> E
+    E -- approved, unchanged, unexpired, unused --> F
+    F --> G[Local event]
+    F --> H{GATEWAY_MODE}
+    H -- simulate, default --> I[Dry run]
+    H -- live --> J[n8n webhook]
+    F --> K[Audit log]
 ```
 
 ## Exposed MCP primitives
@@ -35,8 +39,8 @@ flowchart TD
 `get_system_status`  
 Returns a small operational status object.
 
-`run_action(action, message, approved)`  
-Runs an allowlisted action. `notify_n8n` requires explicit approval; when no webhook is configured it remains a dry run.
+`run_action(action, message, request_id)`  
+Runs an allowlisted action. The tool has no "approved" argument: whoever calls it cannot authorise it. A sensitive action returns a request id and runs only after a person approves that id.
 
 ### Resources
 
@@ -67,11 +71,42 @@ ruff check src tests
 ruff format --check src tests
 ```
 
-Run the server over Streamable HTTP:
+Run the server over Streamable HTTP (it listens on `127.0.0.1`):
 
 ```bash
 python -m src.server
 ```
+
+## Approving a sensitive action
+
+`notify_n8n` is disabled until the server has somewhere to keep requests and a key to verify decisions. Both settings come from the process environment:
+
+```bash
+export GATEWAY_STATE_DIR="$HOME/.mcp-action-gateway"
+export GATEWAY_APPROVAL_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python -m src.server
+```
+
+PowerShell:
+
+```powershell
+$env:GATEWAY_STATE_DIR = "$HOME\.mcp-action-gateway"
+$env:GATEWAY_APPROVAL_KEY = python -c "import secrets; print(secrets.token_hex(32))"
+python -m src.server
+```
+
+1. The model calls `run_action("notify_n8n", message="...")` and gets `Approval required: request <id>`. Nothing has run.
+2. In a second terminal with the same two settings, a person reviews and decides:
+
+   ```bash
+   python -m src.approve list
+   python -m src.approve approve <id>   # shows the payload, then asks for "yes"
+   python -m src.approve reject <id>
+   ```
+
+3. The model calls `run_action` again with that `request_id` and the same message.
+
+An approval works once, expires 10 minutes after the request, and only for the exact action and message shown. At most 20 requests can wait at a time, and messages over 2,000 characters are refused.
 
 For development, the MCP SDK also provides an Inspector workflow.
 
@@ -81,13 +116,16 @@ For development, the MCP SDK also provides an Inspector workflow.
 Python type hints define tool input/output contracts instead of hand-written protocol parsing.
 
 **Policy boundary**  
-The server does not execute arbitrary tool names. Every action must be allowlisted, and sensitive actions can require explicit approval.
+The server does not execute arbitrary tool names. Every action must be allowlisted. Actions that reach outside the process always require approval, even if the policy configuration omits them.
+
+**Approval outside the model**  
+A boolean the model fills in is not authorisation. The decision is made in a separate command and signed with a key the model is not given. If the approval backend is missing, the action is refused.
 
 **Auditability**  
-Successes, dry runs, and failures are recorded as structured audit events.
+Requests, approvals, rejections, refusals, successes, dry runs, and failures are recorded as structured events. With `GATEWAY_STATE_DIR` set they are appended to `audit.jsonl`; otherwise they stay in memory.
 
 **Safe defaults**  
-The optional n8n adapter does nothing unless `N8N_WEBHOOK_URL` is configured; the public test suite never performs network calls.
+`GATEWAY_MODE` is `simulate` unless set to `live`, so configuring a webhook URL alone sends nothing. The test suite never performs network calls.
 
 **In-memory testing**  
 The official MCP SDK supports testing a server through an in-memory `Client(mcp)` connection, so tests avoid a running port or subprocess.
@@ -111,15 +149,25 @@ async def main():
 asyncio.run(main())
 ```
 
-The result contains `{"status": "ok", "action": "log_event"}`. The test suite verifies tool discovery, event execution/auditing, rejection of unapproved n8n actions, and rejection of unknown actions.
+The result contains `{"status": "ok", "action": "log_event"}`. The test suite covers tool discovery and auditing, self-approval attempts through the MCP protocol, replayed, expired, rejected, altered and forged approvals, simulation versus live delivery, and unknown actions.
 
 ## Integration boundaries
 
-`N8N_WEBHOOK_URL` is read from the process environment when the server is imported. An approved `notify_n8n` call posts JSON with a 10-second timeout; without a URL it records a dry run. The `approved` flag is supplied by the MCP caller: a deployed host must establish human authorization before setting it. This flag is an action-policy check, not user authentication.
+| Setting | Effect |
+|---|---|
+| `GATEWAY_MODE` | `simulate` (default) records a dry run. `live` posts to the webhook. Any other value stops startup. |
+| `N8N_WEBHOOK_URL` | Destination in live mode. Live mode without it refuses the action before asking anyone to approve it. |
+| `GATEWAY_STATE_DIR` | Holds `approvals.db` and `audit.jsonl`. |
+| `GATEWAY_APPROVAL_KEY` | At least 32 characters. Signs approvals. |
 
-Webhook transport failures expose a generic error instead of the private URL or response body. Tests mock both delivery and failures without network calls.
+Live delivery posts JSON with a 10-second timeout. Transport failures expose a generic error instead of the private URL or response body. An approval is spent before delivery is attempted, so a failed delivery needs a new approval (at most once, no automatic retry). Tests mock both delivery and failures.
 
-The audit trail is in memory. Durable storage, retries, and idempotency are extension points rather than implemented guarantees.
+### What this does not protect against
+
+- **A model with shell access.** If the calling agent can run commands as the same user and can read the approval key, it can approve its own requests. Keep the key out of the MCP host's environment.
+- **Someone who can write to the state directory.** Signatures stop made-up approvals, but a copy of a spent row could be restored within its 10-minute lifetime. Keep the directory private.
+- **Who approved.** Possession of the key is the only identity check; there are no user accounts, and the HTTP endpoint has no authentication. Do not expose it beyond localhost.
+- **Data at rest.** Pending and past payloads stay in `approvals.db`, unencrypted.
 
 ## Security / privacy
 

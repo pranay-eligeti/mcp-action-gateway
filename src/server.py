@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from .actions import ActionRegistry, GatewayConfig
+from .approvals import ApprovalStore
 from .audit import AuditLog
 from .policy import ActionPolicy
 
 mcp = MCPServer("Pranay Action Gateway")
 
-audit_log = AuditLog()
+state_dir = os.getenv("GATEWAY_STATE_DIR")
+audit_log = AuditLog(Path(state_dir) / "audit.jsonl" if state_dir else None)
 policy = ActionPolicy(
     allowed_actions=frozenset({"log_event", "notify_n8n"}),
     require_approval_for=frozenset({"notify_n8n"}),
@@ -21,7 +25,11 @@ policy = ActionPolicy(
 registry = ActionRegistry(
     policy=policy,
     audit=audit_log,
-    config=GatewayConfig(n8n_webhook_url=os.getenv("N8N_WEBHOOK_URL")),
+    config=GatewayConfig(
+        n8n_webhook_url=os.getenv("N8N_WEBHOOK_URL"),
+        mode=os.getenv("GATEWAY_MODE") or "simulate",
+    ),
+    approvals=ApprovalStore.from_env(os.environ),
 )
 
 
@@ -32,9 +40,20 @@ async def get_system_status() -> dict[str, str]:
 
 
 @mcp.tool()
-async def run_action(action: str, message: str = "", approved: bool = False) -> dict[str, str]:
-    """Run one allowlisted gateway action with policy and audit controls."""
-    return await registry.run_action(action, {"message": message}, approved=approved)
+async def run_action(action: str, message: str = "", request_id: str = "") -> dict[str, str]:
+    """Run one allowlisted gateway action with policy and audit controls.
+
+    Sensitive actions need a person's approval, given outside this protocol. The first call
+    returns a request id; after a person approves it, call again with that request_id and the
+    same message.
+    """
+    try:
+        return await registry.run_action(
+            action, {"message": message}, request_id=request_id or None
+        )
+    except PermissionError as exc:
+        # ToolError text reaches the caller; other exception messages are masked by the SDK.
+        raise ToolError(str(exc)) from None
 
 
 @mcp.resource("gateway://policy")
@@ -43,7 +62,9 @@ def gateway_policy() -> str:
     return json.dumps(
         {
             "allowed_actions": sorted(policy.allowed_actions),
-            "approval_required_for": sorted(policy.require_approval_for),
+            "approval_required_for": sorted(
+                filter(policy.requires_approval, policy.allowed_actions)
+            ),
         },
         indent=2,
     )

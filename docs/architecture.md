@@ -1,36 +1,34 @@
 # Architecture
 
 ```text
-LLM / MCP host
-      |
-      v
-  MCP Server
-      |
-      v
- typed tool call
-      |
-      v
- Policy / allowlist
-      |
-      +------> approval gate
-      |
+LLM / MCP host                         Person
+      |                                    |
+      v                                    v
+  MCP Server (typed tool call)     python -m src.approve
+      |                                    |
+      v                                    | signed decision
+ Policy / allowlist                        |
+      |                                    |
+      +--> sensitive? --> ApprovalStore <--+
+      |                   (request bound to action + payload)
       v
  Action Registry
    |          |
-   |          +--> n8n webhook adapter (optional)
+   |          +--> n8n adapter: simulate (default) or live
    |
-   +--> local event/audit action
+   +--> local event action
       |
       v
- Audit Log
+ Audit Log (memory, or audit.jsonl)
 ```
 
 ## Design goals
 
 - Make tool schemas explicit through typed Python functions.
-- Keep dangerous or high-impact actions behind an allowlist and approval gate.
+- Keep dangerous or high-impact actions behind an allowlist and an approval the caller cannot grant itself.
+- Fail closed: no approval backend, no sensitive action.
 - Record action outcomes in an audit trail.
-- Keep external integrations optional and disabled by default.
+- Keep external integrations optional and simulated unless live mode is chosen.
 - Make the project testable in-memory without network calls.
 
 The implementation is deliberately a portfolio project. It does not contain

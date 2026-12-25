@@ -1,0 +1,252 @@
+"""The caller of a tool must never be able to authorise its own consequential action."""
+
+import sqlite3
+
+import httpx
+import pytest
+from mcp import Client
+
+from src import server
+from src.actions import ActionRegistry, GatewayConfig
+from src.approvals import ApprovalError, ApprovalRequired, ApprovalStore
+from src.approve import main as approve_cli
+from src.audit import AuditLog
+from src.policy import ActionPolicy
+
+KEY = "test-approval-key-0123456789-abcdefgh"
+URL = "https://example.invalid/webhook/dummy-private-token"
+PAYLOAD = {"message": "ship order 42"}
+
+
+class Clock:
+    now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def policy(require=("notify_n8n",)):
+    return ActionPolicy(frozenset({"log_event", "notify_n8n"}), frozenset(require))
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    """Every HTTP request the gateway makes."""
+    seen = []
+    real_client = httpx.AsyncClient
+
+    def handle(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    return seen
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def store(tmp_path, clock):
+    return ApprovalStore(tmp_path, KEY, ttl_seconds=60, clock=clock)
+
+
+def live(store, audit=None, require=("notify_n8n",), url=URL):
+    return ActionRegistry(
+        policy(require), audit or AuditLog(), GatewayConfig(url, mode="live"), approvals=store
+    )
+
+
+async def request_id(registry, payload=PAYLOAD):
+    with pytest.raises(ApprovalRequired) as raised:
+        await registry.run_action("notify_n8n", payload)
+    return raised.value.request_id
+
+
+async def test_tool_arguments_cannot_approve(monkeypatch, store, sent):
+    monkeypatch.setattr(server, "registry", live(store))
+    async with Client(server.mcp) as client:
+        tools = await client.list_tools()
+        run = next(t for t in tools.tools if t.name == "run_action")
+        assert "approved" not in run.input_schema["properties"]
+
+        result = await client.call_tool(
+            "run_action", {"action": "notify_n8n", "message": "x", "approved": True}
+        )
+
+    assert result.is_error
+    assert "Approval required" in result.content[0].text
+    assert sent == []
+
+
+async def test_no_approval_backend_means_no_action(sent):
+    registry = live(None)
+
+    with pytest.raises(ApprovalError, match="unavailable"):
+        await registry.run_action("notify_n8n", PAYLOAD)
+    with pytest.raises(ApprovalError, match="unavailable"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id="made-up")
+    assert sent == []
+
+
+async def test_an_approval_is_good_for_exactly_one_execution(store, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+
+    result = await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert result["status"] == "sent"
+    with pytest.raises(ApprovalError):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert len(sent) == 1
+
+
+async def test_pending_and_rejected_requests_do_not_execute(store, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+
+    with pytest.raises(ApprovalError, match="pending"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    store.decide(rid, approve=False)
+    with pytest.raises(ApprovalError, match="rejected"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    with pytest.raises(ApprovalError):
+        store.decide(rid, approve=True)
+    assert sent == []
+
+
+async def test_payload_cannot_be_swapped_after_approval(store, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+
+    with pytest.raises(ApprovalError, match="does not match"):
+        await registry.run_action("notify_n8n", {"message": "ship order 9999"}, request_id=rid)
+    assert sent == []
+
+
+async def test_approvals_expire(store, clock, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+    clock.now += 61
+
+    with pytest.raises(ApprovalError, match="expired"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert sent == []
+
+
+async def test_editing_the_database_does_not_approve(store, tmp_path, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    with sqlite3.connect(tmp_path / "approvals.db") as db:
+        db.execute("UPDATE approvals SET status='approved', signature='forged' WHERE id=?", (rid,))
+
+    with pytest.raises(ApprovalError, match="signature"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert sent == []
+
+
+async def test_external_actions_need_approval_even_if_the_policy_forgets(store, sent):
+    registry = live(store, require=())
+
+    with pytest.raises(ApprovalRequired):
+        await registry.run_action("notify_n8n", PAYLOAD)
+    assert sent == []
+
+
+async def test_simulation_is_the_default_and_never_touches_the_network(store, sent):
+    registry = ActionRegistry(policy(), AuditLog(), GatewayConfig(URL), approvals=store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+
+    result = await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+
+    assert result == {"status": "dry_run", "action": "notify_n8n", "mode": "simulate"}
+    assert sent == []
+
+
+async def test_live_mode_without_a_webhook_refuses_and_keeps_the_approval(store, sent):
+    rid = await request_id(live(store))
+    store.decide(rid, approve=True)
+
+    with pytest.raises(PermissionError, match="not configured"):
+        await live(store, url=None).run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert (await live(store).run_action("notify_n8n", PAYLOAD, request_id=rid))["status"] == "sent"
+
+
+def test_unknown_mode_is_rejected():
+    with pytest.raises(ValueError, match="mode"):
+        GatewayConfig(mode="production")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"GATEWAY_APPROVAL_KEY": KEY},
+        {"GATEWAY_STATE_DIR": "x"},
+        {"GATEWAY_STATE_DIR": "x", "GATEWAY_APPROVAL_KEY": "too-short"},
+    ],
+)
+def test_incomplete_configuration_gives_no_approval_backend(env):
+    assert ApprovalStore.from_env(env) is None
+
+
+async def test_person_approves_from_the_command_line_and_it_is_audited(tmp_path, sent, capsys):
+    env = {"GATEWAY_STATE_DIR": str(tmp_path), "GATEWAY_APPROVAL_KEY": KEY}
+    audit_path = tmp_path / "audit.jsonl"
+    registry = live(ApprovalStore.from_env(env), audit=AuditLog(audit_path))
+    rid = await request_id(registry)
+
+    assert approve_cli(["approve", rid], env=env, ask=lambda prompt: "no") == 1
+    assert approve_cli(["approve", rid], env=env, ask=lambda prompt: "yes") == 0
+    assert "ship order 42" in capsys.readouterr().out  # the person sees what they approve
+
+    await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+
+    history = [event.status for event in AuditLog(audit_path).list()]
+    assert history == ["approval_requested", "approved", "success"]
+    written = audit_path.read_text(encoding="utf-8")
+    assert "dummy-private-token" not in written and "ship order 42" not in written
+
+
+async def test_pending_requests_are_capped(store):
+    registry = live(store)
+    for number in range(20):
+        await request_id(registry, {"message": f"request {number}"})
+
+    with pytest.raises(ApprovalError, match="too many"):
+        await registry.run_action("notify_n8n", PAYLOAD)
+
+
+async def test_oversized_messages_are_refused_because_nobody_can_review_them(store, sent):
+    with pytest.raises(ApprovalError, match="too long"):
+        await live(store).run_action("notify_n8n", {"message": "x" * 2001})
+    assert store.pending() == [] and sent == []
+
+
+async def test_terminal_control_characters_cannot_disguise_a_request(tmp_path, capsys):
+    env = {"GATEWAY_STATE_DIR": str(tmp_path), "GATEWAY_APPROVAL_KEY": KEY}
+    rid = await request_id(live(ApprovalStore.from_env(env)), {"message": "harmless\x1b[2K\rfake"})
+
+    assert approve_cli(["show", rid], env=env) == 0
+
+    shown = capsys.readouterr().out
+    assert "\x1b" not in shown and "\r" not in shown and "\\u001b" in shown
+
+
+async def test_a_malformed_webhook_url_is_not_leaked(store, sent):
+    registry = live(store, url="https://example.invalid:dummy-private-token/hook")
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+
+    with pytest.raises(RuntimeError, match="n8n webhook delivery failed"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert all("dummy-private-token" not in event.details for event in registry.audit.list())
