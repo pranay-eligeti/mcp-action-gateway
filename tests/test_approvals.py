@@ -1,6 +1,10 @@
 """The caller of a tool must never be able to authorise its own consequential action."""
 
+import asyncio
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -250,3 +254,138 @@ async def test_a_malformed_webhook_url_is_not_leaked(store, sent):
     with pytest.raises(RuntimeError, match="n8n webhook delivery failed"):
         await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
     assert all("dummy-private-token" not in event.details for event in registry.audit.list())
+
+
+async def test_concurrent_attempts_send_exactly_once(store, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+
+    outcomes = await asyncio.gather(
+        *(registry.run_action("notify_n8n", PAYLOAD, request_id=rid) for _ in range(20)),
+        return_exceptions=True,
+    )
+
+    assert sum(isinstance(outcome, dict) for outcome in outcomes) == 1
+    assert sum(isinstance(outcome, ApprovalError) for outcome in outcomes) == 19
+    assert len(sent) == 1
+
+
+def test_two_processes_worth_of_consumers_cannot_both_spend_one_approval(tmp_path, monkeypatch):
+    """Every caller passes the status check before any of them marks the approval used."""
+    stores = [ApprovalStore(tmp_path, KEY) for _ in range(8)]
+    rid = stores[0].create("notify_n8n", PAYLOAD)
+    stores[0].decide(rid, approve=True)
+    together = threading.Barrier(len(stores))
+    real_sign = ApprovalStore._sign
+
+    def sign(self, *args):
+        together.wait(timeout=10)
+        return real_sign(self, *args)
+
+    monkeypatch.setattr(ApprovalStore, "_sign", sign)
+
+    def spend(store):
+        try:
+            store.consume(rid, "notify_n8n", PAYLOAD)
+            return True
+        except ApprovalError:
+            return False
+
+    with ThreadPoolExecutor(len(stores)) as pool:
+        assert sum(pool.map(spend, stores)) == 1
+
+
+def test_pending_cap_holds_when_requests_arrive_together(tmp_path):
+    def slow_clock():
+        time.sleep(0.005)
+        return 1_000_000.0
+
+    store = ApprovalStore(tmp_path, KEY, clock=slow_clock)
+
+    def ask(number):
+        try:
+            store.create("notify_n8n", {"message": str(number)})
+        except ApprovalError:
+            pass
+
+    with ThreadPoolExecutor(30) as pool:
+        list(pool.map(ask, range(60)))
+
+    assert len(store.pending()) == 20
+
+
+async def test_a_restored_database_row_cannot_be_replayed(store, tmp_path, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+    await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    with sqlite3.connect(tmp_path / "approvals.db") as db:
+        db.execute("UPDATE approvals SET status='approved' WHERE id=?", (rid,))
+
+    with pytest.raises(ApprovalError, match="already used"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert len(sent) == 1
+
+
+async def test_expiry_and_key_are_covered_by_the_signature(store, tmp_path, clock, sent):
+    registry = live(store)
+    rid = await request_id(registry)
+    store.decide(rid, approve=True)
+    with sqlite3.connect(tmp_path / "approvals.db") as db:
+        db.execute("UPDATE approvals SET expires_at = expires_at + 86400 WHERE id=?", (rid,))
+
+    with pytest.raises(ApprovalError, match="signature"):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+
+    other = ApprovalStore(tmp_path, "another-key-0123456789-abcdefghijklm", clock=clock)
+    second = await request_id(registry, {"message": "second"})
+    other.decide(second, approve=True)
+    with pytest.raises(ApprovalError, match="signature"):
+        await registry.run_action("notify_n8n", {"message": "second"}, request_id=second)
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"mode": "live", "url": URL},  # approved as a simulation, then the server goes live
+        {"mode": "live", "url": "https://other.example.invalid/hook"},  # destination moved
+    ],
+)
+async def test_approval_is_bound_to_the_mode_and_destination(store, sent, changed):
+    first_mode = "simulate" if changed["url"] == URL else "live"
+    before = ActionRegistry(policy(), AuditLog(), GatewayConfig(URL, mode=first_mode), store)
+    rid = await request_id(before)
+    store.decide(rid, approve=True)
+    after = ActionRegistry(
+        policy(), AuditLog(), GatewayConfig(changed["url"], mode=changed["mode"]), store
+    )
+
+    with pytest.raises(ApprovalError, match="does not match"):
+        await after.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    assert sent == []
+
+
+async def test_the_person_sees_whether_it_is_real_and_where_it_goes(tmp_path, capsys):
+    env = {"GATEWAY_STATE_DIR": str(tmp_path), "GATEWAY_APPROVAL_KEY": KEY}
+    rid = await request_id(live(ApprovalStore.from_env(env)))
+
+    approve_cli(["show", rid], env=env)
+
+    shown = capsys.readouterr().out
+    assert '"mode": "live"' in shown and "example.invalid" in shown
+    assert "dummy-private-token" not in shown
+
+
+async def test_every_outcome_is_audited_against_its_request(store, sent):
+    audit = AuditLog()
+    registry = live(store, audit=audit)
+    rid = await request_id(registry)
+    with pytest.raises(ApprovalError):
+        await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+    store.decide(rid, approve=True)
+    await registry.run_action("notify_n8n", PAYLOAD, request_id=rid)
+
+    events = [(event.status, rid in event.details) for event in audit.list()]
+    assert events == [("approval_requested", True), ("denied", True), ("success", True)]

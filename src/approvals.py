@@ -77,6 +77,8 @@ class ApprovalStore:
         self._key = key.encode()
         self.ttl_seconds = ttl_seconds
         self.clock = clock
+        # Also refuses a spent request whose database row has been restored.
+        self._spent: set[str] = set()
         with self._db() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS approvals ("
@@ -108,10 +110,15 @@ class ApprovalStore:
     def create(self, action: str, payload: Mapping[str, str]) -> str:
         if any(len(value) > MAX_MESSAGE_LENGTH for value in payload.values()):
             raise ApprovalError(f"Message too long to review (limit {MAX_MESSAGE_LENGTH})")
-        if len(self.pending()) >= MAX_PENDING:
-            raise ApprovalError("Refused: too many requests are already waiting for approval")
         request_id = secrets.token_hex(8)
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")  # count and insert under one write lock
+            waiting = db.execute(
+                "SELECT COUNT(*) FROM approvals WHERE status = 'pending' AND expires_at > ?",
+                (self.clock(),),
+            ).fetchone()[0]
+            if waiting >= MAX_PENDING:
+                raise ApprovalError("Refused: too many requests are already waiting for approval")
             db.execute(
                 "INSERT INTO approvals (id, action, payload, digest, status, expires_at) "
                 "VALUES (?, ?, ?, ?, 'pending', ?)",
@@ -162,6 +169,8 @@ class ApprovalStore:
     def consume(self, request_id: str, action: str, payload: Mapping[str, str]) -> None:
         """Spend an approval on exactly this action and payload, or raise."""
         request = self.get(request_id)
+        if request_id in self._spent:
+            raise ApprovalError("Approval was already used")
         if request.status != "approved":
             state = {"pending": "is still pending", "rejected": "was rejected"}
             raise ApprovalError(f"Approval {state.get(request.status, 'was already used')}")
@@ -169,7 +178,7 @@ class ApprovalStore:
             raise ApprovalError("Approval expired")
         digest = payload_digest(action, payload)
         if digest != request.digest:
-            raise ApprovalError("Action or message does not match what was approved")
+            raise ApprovalError("This does not match what was approved")
         if not hmac.compare_digest(
             request.signature, self._sign(request_id, digest, request.expires_at)
         ):
@@ -181,3 +190,4 @@ class ApprovalStore:
             ).rowcount
         if changed != 1:
             raise ApprovalError("Approval was already used")
+        self._spent.add(request_id)

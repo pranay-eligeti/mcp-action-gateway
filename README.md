@@ -106,7 +106,7 @@ python -m src.server
 
 3. The model calls `run_action` again with that `request_id` and the same message.
 
-An approval works once, expires 10 minutes after the request, and only for the exact action and message shown. At most 20 requests can wait at a time, and messages over 2,000 characters are refused.
+An approval works once, expires 10 minutes after the request, and only for the exact action, message, mode and webhook destination shown. A request approved as a simulation cannot run live. At most 20 requests can wait at a time, and messages over 2,000 characters are refused.
 
 For development, the MCP SDK also provides an Inspector workflow.
 
@@ -165,7 +165,7 @@ Live delivery posts JSON with a 10-second timeout. Transport failures expose a g
 ### What this does not protect against
 
 - **A model with shell access.** If the calling agent can run commands as the same user and can read the approval key, it can approve its own requests. Keep the key out of the MCP host's environment.
-- **Someone who can write to the state directory.** Signatures stop made-up approvals, but a copy of a spent row could be restored within its 10-minute lifetime. Keep the directory private.
+- **Someone who can write to the state directory.** Signatures stop made-up approvals, and a running server refuses a request it has already spent. A spent row restored across a server restart, within its 10 minutes, would be accepted again. Keep the directory private.
 - **Who approved.** Possession of the key is the only identity check; there are no user accounts, and the HTTP endpoint has no authentication. Do not expose it beyond localhost.
 - **Data at rest.** Pending and past payloads stay in `approvals.db`, unencrypted.
 
